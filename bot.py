@@ -29,8 +29,9 @@ from questions import QUESTIONS
 
 # ---------------------------------------------------------------- تنظیمات
 TOKEN = os.getenv("BOT_TOKEN", "").strip()
-QUESTION_TIME = int(os.getenv("QUIZ_TIME", "30"))      # مهلت پاسخ (ثانیه)
-REVEAL_DELAY = int(os.getenv("REVEAL_DELAY", "3"))     # مکث بعد از نمایش جواب (ثانیه)
+QUESTION_TIME = int(os.getenv("QUIZ_TIME", "10"))      # مهلت پاسخ (ثانیه)
+REVEAL_DELAY = int(os.getenv("REVEAL_DELAY", "15"))     # مکث بعد از اتمام مهلت سوال تا سوال بعد (ثانیه)
+NEXT_AFTER_FIRST = int(os.getenv("NEXT_AFTER_FIRST", "2"))  # فاصله بعد از اولین پاسخ تا سوال بعدی (ثانیه)
 FEEDBACK_TTL = int(os.getenv("FEEDBACK_TTL", "0"))     # حذف پیام بازخورد (ثانیه)؛ 0 یعنی پاک نشود
 POINTS_PER_CORRECT = int(os.getenv("POINTS_PER_CORRECT", "15"))  # امتیاز هر جواب درست
 LEVEL_STEP = int(os.getenv("LEVEL_STEP", "100"))                 # امتیاز لازم برای هر لول
@@ -71,6 +72,16 @@ def fa(text: object) -> str:
 def level_of(points: int) -> int:
     """لول بر اساس امتیاز: هر LEVEL_STEP امتیاز یک لول (۱۰۰ → لول ۱، ۲۰۰ → لول ۲، ...)."""
     return points // LEVEL_STEP
+
+
+def cancel_job(job) -> None:
+    """لغو امن یک تایمر؛ اگر تایمر قبلاً اجرا شده باشد خطا نمی‌دهد."""
+    if job is None:
+        return
+    try:
+        job.schedule_removal()
+    except Exception:
+        pass  # تایمر قبلاً اجرا شده / دیگر وجود ندارد
 
 
 def build_q(q: dict) -> dict:
@@ -138,6 +149,7 @@ def start_round(chat_id: int, diff_key: str, count: int, auto: bool = False) -> 
         "diff_label": DIFF_LABELS[diff_key],
         "scores": {},       # user_id -> {"name": ..., "points": ...}
         "answered": set(),   # کسانی که به این سوال جواب داده‌اند
+        "locked": False,     # سوال بسته شده؟ (بعد از اولین پاسخ یا اتمام مهلت)
         "msg_id": None,
         "auto": auto,
         "jobs": [],
@@ -154,6 +166,19 @@ def user_name(user) -> str:
 async def send_current_question(chat_id: int, context: ContextTypes.DEFAULT_TYPE) -> None:
     r = rounds[chat_id]
     q = r["questions"][r["q_idx"]]
+    if context.job_queue is None:
+        # این خطا یعنی وابستگی JobQueue نصب نشده؛ راه‌حل: pip install "python-telegram-bot[job-queue]"
+        logger.error("JobQueue فعال نیست! تایمرها کار نمی‌کنند. پکیج [job-queue] را نصب کن.")
+        await context.bot.send_message(
+            chat_id, "⚠️ خطای داخلی: تایمر سوالات فعال نیست. لطفاً به ادمین خبر بده."
+        )
+        return
+    # لغو تایمرهای قبلی این مسابقه تا تایمر تکراری اجرا نشود
+    for job in r["jobs"]:
+        cancel_job(job)
+    r["jobs"] = []
+    r["locked"] = False          # سوال جدید باز است
+    r["answered"] = set()        # سوال جدید: همه می‌توانند دوباره جواب دهند
     msg = await context.bot.send_message(
         chat_id,
         question_text(r, r["q_idx"]),
@@ -174,6 +199,7 @@ async def on_timeout(context: ContextTypes.DEFAULT_TYPE) -> None:
     r = rounds.get(data["chat_id"])
     if not r or r["round_id"] != data["round_id"] or r["q_idx"] != data["q_idx"]:
         return
+    r["locked"] = True  # مهلت تمام شد؛ دیگر پاسخی پذیرفته نمی‌شود
     q = r["questions"][data["q_idx"]]
     text = question_text(r, data["q_idx"])
     text += f"\n\n⏱ زمان تمام شد!\n✅ جواب صحیح: {q['opts'][q['correct']]}"
@@ -203,8 +229,11 @@ async def advance(context: ContextTypes.DEFAULT_TYPE) -> None:
     r["q_idx"] += 1
     if r["q_idx"] >= r["total"]:
         await finish_round(data["chat_id"], context)
-    else:
+        return
+    try:
         await send_current_question(data["chat_id"], context)
+    except Exception as exc:
+        logger.error("نمایش سوال بعدی ناموفق بود: %s", exc)
 
 
 async def delete_later(context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -220,6 +249,8 @@ async def finish_round(chat_id: int, context: ContextTypes.DEFAULT_TYPE) -> None
     r = rounds.pop(chat_id, None)
     if not r:
         return
+    for job in r.get("jobs", []):
+        cancel_job(job)
     if r["auto"]:
         return  # سوال خودکار: فقط نمایش جواب کافی است
     scores = sorted(r["scores"].items(), key=lambda kv: kv[1]["points"], reverse=True)
@@ -296,7 +327,7 @@ async def cmd_cancel(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         await update.message.reply_text("⚠️ مسابقه‌ای در جریان نیست.")
         return
     for job in r.get("jobs", []):
-        job.schedule_removal()
+        cancel_job(job)
     await update.message.reply_text("🚫 مسابقه‌ی جاری لغو شد.")
 
 
@@ -404,7 +435,7 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         except ValueError:
             await query.answer("⚠️ خطا در پاسخ.")
             return
-        if rid != r["round_id"] or qidx != r["q_idx"]:
+        if rid != r["round_id"] or qidx != r["q_idx"] or r.get("locked"):
             await query.answer("🔒 این سوال بسته شده است!")
             return
         user = query.from_user
@@ -440,6 +471,19 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
                 f"📊 امتیازت: {fa(pts)} | لول {fa(level_of(pts))}"
             )
         await query.answer("✅" if is_correct else "❌")
+        # --- اولین پاسخ به این سوال: سوال می‌بندد و بلافاصله به سوال بعدی می‌رویم
+        r["locked"] = True
+        for job in r["jobs"]:
+            cancel_job(job)
+        r["jobs"] = []
+        reveal_text = question_text(r, qidx)
+        reveal_text += f"\n\n✅ جواب صحیح: {q['opts'][q['correct']]}"
+        if q.get("exp"):
+            reveal_text += f"\n💡 {q['exp']}"
+        try:
+            await query.message.edit_text(reveal_text, reply_markup=reveal_kb(q))
+        except Exception as exc:
+            logger.warning("ویرایش پیام سوال ناموفق بود: %s", exc)
         msg = await query.message.reply_text(text)
         if FEEDBACK_TTL > 0:
             context.job_queue.run_once(
@@ -447,6 +491,12 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
                 FEEDBACK_TTL,
                 data={"chat_id": chat_id, "msg_id": msg.message_id},
             )
+        next_job = context.job_queue.run_once(
+            advance,
+            NEXT_AFTER_FIRST,
+            data={"chat_id": chat_id, "round_id": r["round_id"]},
+        )
+        r["jobs"].append(next_job)
         return
 
     # --- دکمه‌های قفل‌شده بعد از پایان سوال
